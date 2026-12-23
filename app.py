@@ -324,12 +324,12 @@ def page(title,body,user=None,refresh=None,admin_pdf_fund=None):
         elif key=="opp_bloomberg": active=(t=="opportunity bloomberg delta monitor")
         elif key=="opp_daily": active=(t=="opportunity bloomberg daily return")
         elif key=="opp_yahoo": active=(t=="opportunity yahoo daily return")
-        elif key=="admin": active=t in {"admin","fortress setup","opportunity setup","opportunity bloomberg visibility","users","online users","audit","nirvana import","nirvana import preview","map import","import preview","daily return upload","exposure pdf upload"}
+        elif key=="admin": active=t in {"admin","fortress setup","opportunity setup","opportunity bloomberg visibility","fortress bloomberg visibility","users","online users","audit","nirvana import","nirvana import preview","map import","import preview","daily return upload","exposure pdf upload"}
         return "active" if active else ""
 
     if user:
         _record_user_seen(user.get("username"))
-    admin_titles={"admin","fortress setup","opportunity setup","opportunity bloomberg visibility","users","online users","audit","nirvana import","nirvana import preview","map import","import preview","daily return upload","exposure pdf upload"}
+    admin_titles={"admin","fortress setup","opportunity setup","opportunity bloomberg visibility","fortress bloomberg visibility","users","online users","audit","nirvana import","nirvana import preview","map import","import preview","daily return upload","exposure pdf upload"}
     is_admin_page=bool(user and user.get("username")==ADMIN_USER and str(title or "").lower() in admin_titles)
 
     if user:
@@ -377,6 +377,7 @@ def page(title,body,user=None,refresh=None,admin_pdf_fund=None):
           '<div class="side-group"><div class="side-group-title">Fortress Fund</div>'
           f'<a href="/admin/fortress" class="{sactive("fortress setup","nirvana import","nirvana import preview","map import","import preview","daily return upload")}">PNL / Exposure Upload</a>'
           f'<a href="/admin/fortress/exposure-pdf" class="{sactive("exposure pdf upload") if admin_pdf_fund=="fortress" else ""}">Exposure Upload (PDF)</a>'
+          f'<a href="/admin/fortress/bloomberg-visibility" class="{sactive("fortress bloomberg visibility")}">Bloomberg Row Visibility</a>'
           '<a href="/">Delta Positions</a><a href="/bloomberg-daily-return">Bloomberg Daily Return</a><a href="/daily-return">Yahoo Daily Return</a></div>'
           '<div class="side-group"><div class="side-group-title">Opportunity Fund</div>'
           f'<a href="/admin/opportunity" class="{sactive("opportunity setup")}">PNL / Exposure Upload</a>'
@@ -816,6 +817,41 @@ def _opp_bloomberg_visibility_positions(db):
     for row in calc.get("rows", []):
         unique.setdefault(_opp_position_identity(row), row)
     return list(unique.items()), str(baseline.get("report_date") or "")
+
+
+# Fortress Bloomberg Daily Return: independent, persistent per-viewer ROW VISIBILITY.
+# Do not remove any position from P&L, NAV, calculations, collector or exports.
+_FORTRESS_BLOOMBERG_ROW_VISIBILITY_KEY = "fortress_bloomberg_hidden_rows_by_user_v1"
+
+
+def _fortress_bloomberg_hidden_by_user(db):
+    stored = _json_setting(db, _FORTRESS_BLOOMBERG_ROW_VISIBILITY_KEY, {})
+    if not isinstance(stored, dict):
+        return {}
+    out = {}
+    for username, keys in stored.items():
+        if not isinstance(username, str) or not isinstance(keys, list):
+            continue
+        out[username.strip().lower()] = sorted({
+            key for key in keys if isinstance(key, str) and
+            (key.startswith("OPTION|") or key.startswith("EQUITY|"))
+        })
+    return out
+
+
+def _fortress_bloomberg_visibility_positions(db):
+    """Use the Fortress Bloomberg table inventory including intraday overlays."""
+    baseline, positions = _fortress_daily_positions(db)
+    if not baseline:
+        return [], ""
+    snapshot, _age = latest_snapshot(db)
+    calc = _daily_with_ledger(db, "fortress", "bloomberg", positions,
+                              float(baseline.nav_usd or 0), snapshot,
+                              baseline.report_date)
+    unique = {}
+    for row in calc.get("rows", []):
+        unique.setdefault(_opp_position_identity(row), row)
+    return list(unique.items()), str(baseline.report_date or "")
 
 
 def _opp_report_day(report_date=""):
@@ -4344,6 +4380,112 @@ async def opportunity_bloomberg_visibility_save(request:Request):
     return RedirectResponse("/admin/opportunity/bloomberg-visibility?user="+quote(name)+"&saved=1",303)
 
 
+@app.get("/admin/fortress/bloomberg-visibility")
+def fortress_bloomberg_visibility_admin(request:Request, user:str="", saved:str=""):
+    u=require_admin(request)
+    with SessionLocal() as db:
+        viewers=[x for x in db.query(User).order_by(User.username).all()
+                 if x.username!=ADMIN_USER]
+        configurations=_fortress_bloomberg_hidden_by_user(db)
+        positions, report_date=_fortress_bloomberg_visibility_positions(db)
+
+    viewer_names=[x.username for x in viewers]
+    selected=user.strip().lower() if user.strip().lower() in viewer_names else (viewer_names[0] if viewer_names else "")
+    current_hidden=set(configurations.get(selected, []))
+    position_keys={key for key,_row in positions}
+    missing_keys=sorted(current_hidden-position_keys)
+
+    style="""<style>
+.opp-vis-table{min-width:590px}.opp-vis-table th:first-child,.opp-vis-table td:first-child{text-align:center;width:85px}
+.opp-vis-checkbox{display:inline-flex;align-items:center;justify-content:center;gap:7px;cursor:pointer;min-height:30px}
+.opp-vis-checkbox input{width:17px;height:17px;cursor:pointer;accent-color:#185a9d}
+.opp-vis-controls{display:flex;align-items:flex-end;gap:12px;flex-wrap:wrap;margin:10px 0 15px}
+.opp-vis-controls select{min-width:190px}.opp-vis-caption{color:#536985;font-size:12.5px;line-height:1.5}
+.opp-vis-current{background:#eef6ff;color:#174c83;border:1px solid #d0e4fa;padding:10px 12px;border-radius:9px;margin:10px 0}
+.opp-vis-table tr.is-hidden td{background:#fff9ed}
+</style>"""
+    if not viewers:
+        content='<div class="card"><p>No viewer accounts are available. Create a viewer in <a href="/admin/users">User Management</a>.</p></div>'
+    else:
+        options=''.join(f'<option value="{html.escape(x.username,quote=True)}" '
+                        f'{"selected" if x.username==selected else ""}>'
+                        f'{html.escape(x.username)}{" (disabled)" if not x.active else ""}</option>'
+                        for x in viewers)
+        selector=(f'<form method="get" action="/admin/fortress/bloomberg-visibility" class="opp-vis-controls">'
+                  f'<label>Select viewer<select name="user" onchange="this.form.submit()">{options}</select></label>'
+                  f'<button class="secondary" type="submit">Load user</button></form>')
+        saved_notice=('<div class="opp-vis-current"><strong>Saved.</strong> '
+                      'This viewer will not see the checked rows on the Fortress Bloomberg Daily Return page.</div>'
+                      if saved=="1" else "")
+        table_rows=[]
+        for key,row in positions:
+            checked=' checked' if key in current_hidden else ''
+            label=html.escape(_opp_position_label(row))
+            quantity=f'{float(row.get("quantity") or 0):,.0f}'
+            mark=row.get('baseline_price')
+            previous='—' if mark is None else f'${float(mark):,.2f}'
+            table_rows.append(
+                f'<tr class="{"is-hidden" if checked else ""}">'
+                f'<td><label class="opp-vis-checkbox" title="Hide this row for the selected viewer">'
+                f'<input class="opp-vis-check" type="checkbox" name="position_key" '
+                f'value="{html.escape(key,quote=True)}"{checked}><span>Hide</span></label></td>'
+                f'<td>{label}</td><td>{quantity}</td><td>{previous}</td></tr>')
+        for key in missing_keys:
+            table_rows.append(
+                f'<tr class="is-hidden"><td><label class="opp-vis-checkbox">'
+                f'<input class="opp-vis-check" type="checkbox" name="position_key" '
+                f'value="{html.escape(key,quote=True)}" checked><span>Hide</span></label></td>'
+                f'<td>{html.escape(key.replace("|"," · "))} <span class="muted">(not in current P&amp;L)</span></td>'
+                f'<td>—</td><td>—</td></tr>')
+        table=''.join(table_rows) or '<tr><td colspan="4">No Fortress Bloomberg Daily Return positions loaded yet.</td></tr>'
+        content=(f'<div class="card"><h2>Viewer: {html.escape(selected)}</h2>{selector}{saved_notice}'
+                 f'<p class="opp-vis-caption">Tick <strong>Hide</strong> beside the positions this user should NOT see. '
+                 f'Saving replaces this user\'s existing selections only; all other viewers are unchanged. '
+                 f'Positions are identified by ticker, instrument type, expiry, option type and strike, so the rule persists across P&amp;L uploads. '
+                 f'The full calculations, NAV, P&amp;L, Live Exposure, other pages and report exports are NOT modified.</p>'
+                 f'<div class="opp-vis-current"><strong>{len(current_hidden)}</strong> hidden positions saved for '
+                 f'<strong>{html.escape(selected)}</strong> · Current Fortress report: {html.escape(report_date or "not uploaded")}</div>'
+                 f'<form method="post" action="/admin/fortress/bloomberg-visibility">'
+                 f'<input type="hidden" name="username" value="{html.escape(selected,quote=True)}">'
+                 f'<div class="opp-vis-controls"><button type="button" class="secondary" onclick="document.querySelectorAll(\'.opp-vis-check\').forEach(x=>x.checked=true)">Select all</button>'
+                 f'<button type="button" class="secondary" onclick="document.querySelectorAll(\'.opp-vis-check\').forEach(x=>x.checked=false)">Clear all</button>'
+                 f'<button type="submit">Save Visibility for {html.escape(selected)}</button></div>'
+                 f'<div style="overflow-x:auto"><table class="opp-vis-table"><thead><tr><th>Hide</th><th>Position</th><th>Qty</th><th>Previous Mark</th></tr></thead>'
+                 f'<tbody>{table}</tbody></table></div>'
+                 f'<div style="margin-top:14px"><button type="submit">Save Visibility for {html.escape(selected)}</button></div>'
+                 f'</form></div>')
+    body=(admin_tabs()+style+'<h1>Fortress Bloomberg Row Visibility</h1>'
+          '<div class="card"><p><strong>Display-only, per-user setting.</strong> '
+          'Only the individual position rows on <a href="/bloomberg-daily-return">'
+          'Fortress Bloomberg Daily Return</a> are hidden for the chosen viewer. '
+          'No positions are removed, and financial calculations and reports remain unchanged. '
+          'The Admin always sees every row.</p></div>'+content)
+    return page("Fortress Bloomberg Visibility",body,u)
+
+
+@app.post("/admin/fortress/bloomberg-visibility")
+async def fortress_bloomberg_visibility_save(request:Request):
+    u=require_admin(request)
+    form=await request.form()
+    name=str(form.get("username") or "").strip().lower()
+    requested=set(str(x) for x in form.getlist("position_key"))
+    with SessionLocal() as db:
+        viewer=db.query(User).filter_by(username=name).first()
+        if not viewer or name==ADMIN_USER or viewer.role=="admin":
+            raise HTTPException(400,"Choose a valid viewer account.")
+        saved=_fortress_bloomberg_hidden_by_user(db)
+        positions,_report_day=_fortress_bloomberg_visibility_positions(db)
+        allowed={key for key,_row in positions} | set(saved.get(name, []))
+        if not requested.issubset(allowed):
+            raise HTTPException(400,"Unrecognized position selection. Reload the page and retry.")
+        saved[name]=sorted(requested)
+        _set_json_setting(db,_FORTRESS_BLOOMBERG_ROW_VISIBILITY_KEY,saved)
+        audit(db,u["username"],"FORTRESS_BLOOMBERG_VIEWER_VISIBILITY",
+              f"viewer={name}; hidden_count={len(requested)}; position_ids={','.join(sorted(requested)[:10])}")
+        db.commit()
+    return RedirectResponse("/admin/fortress/bloomberg-visibility?user="+quote(name)+"&saved=1",303)
+
+
 @app.get("/admin/opportunity")
 def opportunity_admin(request:Request):
     u=require_admin(request)
@@ -4991,7 +5133,12 @@ def bloomberg_daily_return_page(request:Request):
     total=calc["coverage_total"]
     ret=calc["estimated_return_pct"]
     complete=calc["complete"]
-    for r in calc["rows"]:
+    # Display-only filtering after all Fortress calculations. The saved selection
+    # is read from the independent Fortress key, never Opportunity's key.
+    with SessionLocal() as db:
+        hidden_by_user=_fortress_bloomberg_hidden_by_user(db)
+    visible_rows=_opp_bloomberg_rows_for_viewer(calc["rows"],u["username"],hidden_by_user)
+    for r in visible_rows:
         posname=_opp_position_label(r)
         fmt=lambda value: "—" if value is None else f'${float(value):.2f}'
         prev_txt=fmt(r.get("baseline_price"));bid_txt=fmt(r.get("bid"));ask_txt=fmt(r.get("ask"))
@@ -5044,7 +5191,9 @@ Formula: (Current Mark − Previous P&amp;L Report Price) × Quantity × Multipl
 Daily Return = Total Estimated P&amp;L ÷ Baseline NAV.
 </div></div>
 <div class="card daily-return-card">{_MARKET_VALUE_MOBILE_NOTE_HTML}<table class="daily-return-table daily-bloomberg"><thead><tr><th>Position</th><th>Qty</th><th>Previous Mark</th><th>Bloomberg Bid</th><th>Bloomberg Ask</th><th>Bloomberg Market</th><th>Change</th>{_MARKET_VALUE_HEADER_HTML}<th>Estimated P&amp;L</th><th>Effective Source</th>{_LIVE_EXPOSURE_HEADER}{_DAILY_BLOOMBERG_IRR_HEADER}{_DAILY_BLOOMBERG_OOM_HEADER}</tr></thead><tbody>{rows}</tbody></table></div>'''
-    return page("Bloomberg Daily Return",body,u,60)
+    response=page("Bloomberg Daily Return",body,u,60)
+    response.headers["Cache-Control"]="private, no-store"
+    return response
 
 @app.get("/admin/daily-return")
 def daily_return_admin(request:Request):
