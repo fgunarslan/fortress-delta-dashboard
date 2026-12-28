@@ -5,6 +5,8 @@ from datetime import datetime,timezone,date,timedelta
 from zoneinfo import ZoneInfo
 from urllib.parse import quote,unquote
 from io import BytesIO
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
+from functools import wraps
 from openpyxl import load_workbook,Workbook
 from pypdf import PdfReader,PdfWriter
 from fastapi import FastAPI,Request,Form,UploadFile,File,HTTPException
@@ -540,6 +542,10 @@ form[style*="display:flex"]{{align-items:center!important}}form[style*="display:
 
 
 /* v6.15.7.11: Bloomberg Daily Return columns only; preserve calculation/export engines. */
+@media(min-width:761px) and (max-width:1600px){{
+  table.daily-bloomberg :is(th,td){{padding-left:6px;padding-right:6px}}
+  table.daily-bloomberg thead th{{white-space:normal}}
+}}
 .daily-bloomberg .strike-irr{{display:inline-block;min-width:68px;padding:5px 7px;border-radius:7px;font-weight:700;font-variant-numeric:tabular-nums;color:#182642}}
 .daily-bloomberg .strike-irr-green{{background:#dcfce7;color:#166534}}
 .daily-bloomberg .dr-irr-info{{cursor:help;text-decoration:none;border:0;font-size:11px;color:#4c648b;font-weight:600}}
@@ -592,7 +598,9 @@ form[style*="display:flex"]{{align-items:center!important}}form[style*="display:
 <script>(function(){{
   const buttons=document.querySelectorAll('.mv-info-button');
   if(!buttons.length)return;
-  const message='Market Value = the full-precision Market Price × signed Qty × multiplier (100 for options; 1 for stocks). The Market Price column shows 2 decimals, but Market Value uses the unrounded source price. For example, BID $0.00 and ASK $0.05 give MID $0.025 (displayed $0.03); the calculation uses $0.025. Therefore multiplying the displayed price can produce a different amount.';
+  const message=document.querySelector('table.daily-bloomberg')
+    ? 'Market Value uses the full Bloomberg market price × signed quantity × multiplier (100 for options, 1 for stocks). Prices show three decimals. For a bid of $1.27 and an ask of $1.40, the midpoint is $1.335. Hover over a price to see all available digits.'
+    : 'Market Value = the full-precision Market Price × signed Qty × multiplier (100 for options; 1 for stocks). The Market Price column shows 2 decimals, but Market Value uses the unrounded source price. For example, BID $0.00 and ASK $0.05 give MID $0.025 (displayed $0.03); the calculation uses $0.025. Therefore multiplying the displayed price can produce a different amount.';
   const tip=document.createElement('div');
   tip.id='mv-value-help';tip.className='mv-info-bubble';tip.setAttribute('role','tooltip');tip.textContent=message;tip.hidden=true;document.body.appendChild(tip);
   let active=null;
@@ -1056,6 +1064,46 @@ def _dr_position_key(p):
         return ("OPTION",str(p.get("ticker") or "").upper(),str(p.get("expiry") or ""),str(p.get("option_type") or "").upper(),round(float(p.get("strike") or 0),6))
     return ("EQUITY",str(p.get("ticker") or "").upper())
 
+# v6.15.7.24. Keep received price digits through the entire Bloomberg calculation.
+# Decimal context is local to each call. Never parse a rendered price back into a formula.
+def _bb_precision(fn):
+    @wraps(fn)
+    def run(*args, **kwargs):
+        with localcontext() as ctx:
+            ctx.prec = max(ctx.prec, 64)
+            return fn(*args, **kwargs)
+    return run
+
+
+def _bb_number(value):
+    try:
+        result = value if isinstance(value, Decimal) else Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError) as exc:
+        raise ValueError("Invalid Bloomberg number") from exc
+    if not result.is_finite():
+        raise ValueError("Non-finite Bloomberg number")
+    return result
+
+
+def _bb_price_text(value, *, change=False):
+    """Only presentation rounds. Hide the sign of a zero at display precision."""
+    if value is None:
+        return "—"
+    with localcontext() as ctx:
+        ctx.rounding = ROUND_HALF_UP
+        number = _bb_number(value)
+        if change:
+            return format(number, "+z.3f")
+        return "$" + format(number, "z.3f")
+
+
+def _bb_price_cell(value, *, change=False):
+    if value is None:
+        return "<td>—</td>"
+    raw = format(_bb_number(value), "f")
+    return f'<td title="Full value: {raw}">{_bb_price_text(value, change=change)}</td>'
+
+
 def _bloomberg_mark_map(snapshot):
     out={}
     if not snapshot:
@@ -1067,38 +1115,51 @@ def _bloomberg_mark_map(snapshot):
                 key=("OPTION",str(r.get("ticker") or "").upper(),str(r.get("expiry") or ""),str(r.get("option_type") or "").upper(),round(float(r.get("strike") or 0),6))
             else:
                 key=("EQUITY",str(r.get("ticker") or "").upper())
-            out[key]={
-                "mark":r.get("market_mark",r.get("option_mark")),
-                "source":r.get("market_source",r.get("option_mark_source")) or "",
-                "bid":r.get("market_bid",r.get("option_bid")),
-                "ask":r.get("market_ask",r.get("option_ask")),
-                "last":r.get("market_last",r.get("option_last")),
-            }
+            source=r.get("market_source",r.get("option_mark_source")) or ""
+            mark=r.get("market_mark",r.get("option_mark"))
+            bid=r.get("market_bid",r.get("option_bid"))
+            ask=r.get("market_ask",r.get("option_ask"))
+            # Rebuild only an explicitly marked two-sided MID or ASK/2 from
+            # its raw quotes. Keep the collector's fallback and manual precedence.
+            if mark is not None:
+                mark=_bb_number(mark)
+                try:
+                    if source in ("PX_BID/ASK_MID","EQUITY_BID/ASK_MID"):
+                        b,a=_bb_number(bid),_bb_number(ask)
+                        if 0 <= b <= a:
+                            mark=(b+a)/2
+                    elif source=="PX_ASK_HALF" and _bb_number(ask)>0:
+                        mark=_bb_number(ask)/2
+                except ValueError:
+                    pass  # The original source mark is still available.
+            out[key]={"mark":mark, "source":source, "bid":bid, "ask":ask,
+                      "last":r.get("market_last",r.get("option_last"))}
         except Exception:
             continue
     return out
 
+@_bb_precision
 def _calc_bloomberg_daily(positions,nav,snapshot,manual_field="bloomberg_manual_price"):
     marks=_bloomberg_mark_map(snapshot)
-    total=0.0; valid=0; rows=[]
+    total=Decimal(0); valid=0; rows=[]
     for p in positions:
         q=marks.get(_dr_position_key(p),{})
         market=q.get("mark"); source=q.get("source") or ""; manual=p.get(manual_field)
         if source in ("PX_BID/ASK_MID","PX_ASK_HALF","EQUITY_BID/ASK_MID") and market is not None:
-            current=float(market); eff="BLOOMBERG MID" if source!="PX_ASK_HALF" else "BLOOMBERG ASK/2"
+            current=_bb_number(market); eff="BLOOMBERG MID" if source!="PX_ASK_HALF" else "BLOOMBERG ASK/2"
         elif manual is not None:
-            current=float(manual); eff="MANUAL OVERRIDE"
+            current=_bb_number(manual); eff="MANUAL OVERRIDE"
         elif market is not None:
-            current=float(market); eff="BLOOMBERG LAST"
+            current=_bb_number(market); eff="BLOOMBERG LAST"
         else:
             current=None; eff="UNAVAILABLE"
         prev=p.get("baseline_price"); pnl=chg=contrib=None
         if current is not None and prev is not None:
-            chg=current-float(prev); pnl=chg*float(p.get("quantity") or 0)*float(p.get("multiplier") or 1); total+=pnl; valid+=1
-            contrib=pnl/float(nav)*100 if nav else None
+            chg=current-_bb_number(prev); pnl=chg*_bb_number(p.get("quantity") or 0)*_bb_number(p.get("multiplier") or 1); total+=pnl; valid+=1
+            contrib=pnl*100/_bb_number(nav) if nav else None
         rows.append({**p,"market_mark":market,"market_source":source,"bid":q.get("bid"),"ask":q.get("ask"),"last":q.get("last"),"current_mark":current,"effective_source":eff,"change":chg,"estimated_pnl":pnl,"contribution_pct":contrib})
     n=len(positions)
-    return {"rows":rows,"estimated_pnl":total,"estimated_return_pct":total/float(nav)*100 if nav else 0.0,"coverage_valid":valid,"coverage_total":n,"complete":bool(n and valid==n)}
+    return {"rows":rows,"estimated_pnl":total,"estimated_return_pct":total*100/_bb_number(nav) if nav else Decimal(0),"coverage_valid":valid,"coverage_total":n,"complete":bool(n and valid==n)}
 
 
 # === v6.15 Intraday trade ledger / verified expiration (additive; no migration) ===
@@ -1244,6 +1305,7 @@ def _confirmed_expiry_keys(db,fund,baseline_day,as_of=None):
     return {_dr_position_key(x) for x in _expiry_history(db,fund)
             if x.get("status")=="CONFIRMED_WORTHLESS" and baseline_day < x.get("expiry","") <= as_of}
 
+@_bb_precision
 def _daily_with_ledger(db,fund,source,positions,nav,snapshot,baseline_date):
     """v6.15 unchanged pricing plus intraday cash flows and v6.15.1 provisional expiry."""
     if source=="bloomberg":
@@ -1270,38 +1332,45 @@ def _daily_with_ledger(db,fund,source,positions,nav,snapshot,baseline_date):
         else:
             fresh=calculate_mark_to_market_return([p],nav,quote_data=quotes)
         rows[k]=dict(fresh["rows"][0])
-    newrows=[];total=0.0;valid=0
+    number = _bb_number if source=="bloomberg" else float
+    def pct(amount):
+        if not nav:
+            return number(0)
+        if source=="bloomberg":
+            return amount*100/number(nav)
+        return amount/number(nav)*100
+    newrows=[];total=number(0);valid=0
     for k,p in raw.items():
-        r=rows[k];q0=float(p.get("quantity") or 0)
+        r=rows[k];q0=number(p.get("quantity") or 0)
         ls=legs.get(k,[])
-        dq=sum(float(t["signed_quantity"]) for t in ls)
-        net=round(q0+dq,9)
+        dq=sum(number(t["signed_quantity"]) for t in ls)
+        net=q0+dq if source=="bloomberg" else round(q0+dq,9)
         mark=r.get("current_mark")
         expiry_info=expiry_status.get(k)
         zero=k in zero_keys
         if zero:
-            mark=0.0;r["current_mark"]=0.0
+            mark=number(0);r["current_mark"]=mark
             r["effective_source"]=("VERIFIED EXPIRED WORTHLESS" if expiry_info["status"]=="CONFIRMED"
                                    else "AUTO OTM EXPIRY ($0 ESTIMATE)")
         if mark is None and abs(net)<1e-8:
-            mark=0.0;r["current_mark"]=0.0;r["effective_source"]="CLOSED (TRADE CASH FLOWS)"
+            mark=number(0);r["current_mark"]=mark;r["effective_source"]="CLOSED (TRADE CASH FLOWS)"
         previous=p.get("baseline_price")
-        multiplier=float(p.get("multiplier") or 1)
+        multiplier=number(p.get("multiplier") or 1)
         pnl=None
         if mark is not None and (previous is not None or not q0):
-            pnl=q0*(float(mark)-float(previous or 0))*multiplier
-            pnl+=sum(float(t["signed_quantity"])*(float(mark)-float(t["execution_price"]))*multiplier for t in ls)
+            pnl=q0*(number(mark)-number(previous or 0))*multiplier
+            pnl+=sum(number(t["signed_quantity"])*(number(mark)-number(t["execution_price"]))*multiplier for t in ls)
             total+=pnl;valid+=1
         r["base_quantity"]=q0;r["quantity"]=net;r["intraday_trades"]=len(ls)
         r["expired_confirmed"]=bool(expiry_info and expiry_info["status"]=="CONFIRMED")
         r["expired_auto_estimate"]=bool(expiry_info and expiry_info["status"]=="AUTO")
         r["estimated_pnl"]=pnl
-        r["contribution_pct"]=pnl/float(nav)*100 if pnl is not None and nav else None
-        r["change"]=float(mark)-float(previous) if mark is not None and previous is not None else None
+        r["contribution_pct"]=pct(pnl) if pnl is not None and nav else None
+        r["change"]=number(mark)-number(previous) if mark is not None and previous is not None else None
         r["baseline_price"]=previous;r["previous_mark"]=previous
         newrows.append(r)
     return {**calc,"rows":newrows,"estimated_pnl":total,
-            "estimated_return_pct":total/float(nav)*100 if nav else 0.0,
+            "estimated_return_pct":pct(total),
             "coverage_valid":valid,"coverage_total":len(newrows),
             "complete":bool(newrows and valid==len(newrows)),
             "intraday_count":len(trades),"expired_confirmed_count":sum(1 for r in expiry_status.values() if r["status"]=="CONFIRMED"),
@@ -1742,17 +1811,17 @@ def _fortress_export_baseline(db):
         "expiry":p.expiry,
         "option_type":p.option_type,
         "strike":p.strike,
-        "quantity":float(p.quantity),
-        "multiplier":float(p.multiplier or 100),
-        "baseline_price":float(p.baseline_price) if p.baseline_price is not None else None,
+        "quantity":p.quantity,
+        "multiplier":p.multiplier or 100,
+        "baseline_price":p.baseline_price,
         "yahoo_manual_price":float(p.yahoo_manual_price) if p.yahoo_manual_price is not None else None,
-        "bloomberg_manual_price":float(p.bloomberg_manual_price) if p.bloomberg_manual_price is not None else None,
+        "bloomberg_manual_price":p.bloomberg_manual_price,
     } for p in dbpos]
     baseline={
         "report_date":b.report_date,
         "run_date":b.run_date,
         "filename":b.filename,
-        "nav_usd":float(b.nav_usd),
+        "nav_usd":b.nav_usd,
     }
     return baseline,positions
 
@@ -1816,6 +1885,7 @@ def _collect_delta_export(fund_key):
         "report_key":"delta",
     }
 
+@_bb_precision
 def _daily_market_value(row):
     """Mark-to-market position value, signed with quantity.
 
@@ -1826,10 +1896,11 @@ def _daily_market_value(row):
     if market is None:
         return None
     try:
-        qty=float(row.get("quantity") or 0)
         instrument=str(row.get("instrument_type") or "").upper()
         multiplier=100 if instrument=="OPTION" else 1
-        return float(market)*qty*multiplier
+        if isinstance(market, Decimal):
+            return market * _bb_number(row.get("quantity") or 0) * multiplier
+        return float(market)*float(row.get("quantity") or 0)*multiplier
     except (TypeError, ValueError, OverflowError):
         return None
 
@@ -1872,7 +1943,7 @@ def _collect_daily_export(fund_key,source_key):
             positions=_opp_baseline_positions_for_calc(baseline)
             if source_key=="bloomberg":
                 snap,_=_latest_opportunity_snapshot(db)
-                calc=_daily_with_ledger(db,"opportunity","bloomberg",positions,float(baseline.get("nav_usd") or 0),snap,baseline.get("report_date"))
+                calc=_daily_with_ledger(db,"opportunity","bloomberg",positions,baseline.get("nav_usd") or 0,snap,baseline.get("report_date"))
             else:
                 snap=_latest_yahoo_v2_fund_snapshot(db,"opportunity")
                 calc=_daily_with_ledger(db,"opportunity","yahoo",positions,float(baseline.get("nav_usd") or 0),snap,baseline.get("report_date"))
@@ -1900,8 +1971,13 @@ def _collect_daily_export(fund_key,source_key):
     ]
 
     rows=[]
+    risk=[]
+    if source_key=="bloomberg":
+        mids=_daily_bloomberg_mid_lookup(snap)
+        spots=_daily_bloomberg_oom_lookup(snap)
     for r in calc.get("rows",[]) or []:
         if source_key=="bloomberg":
+            risk.append(_bb_export_risk(r, mids, spots))
             bid=r.get("bid"); ask=r.get("ask"); market=r.get("market_mark")
             manual=r.get("bloomberg_manual_price")
             current=r.get("current_mark")
@@ -1938,7 +2014,10 @@ def _collect_daily_export(fund_key,source_key):
         "summary":summary,
         "headers":headers,
         "rows":rows,
-        "formats":["text","integer","price","price","price","price","currency2","price","price","currency2","percent4","text"],
+        "formats":(["text","integer","price3","price3","price3","price3","currency2","price3","price3","currency2","percent4","text"]
+                   if source_key=="bloomberg" else
+                   ["text","integer","price","price","price","price","currency2","price","price","currency2","percent4","text"]),
+        **({"_bb_risk":risk} if source_key=="bloomberg" else {}),
         "fund":fund_key,
         "report_key":f"{source_key}-daily-return",
     }
@@ -1993,6 +2072,7 @@ def _xlsx_report_bytes(report):
             if fmt=="integer": cell.number_format='#,##0;[Red]-#,##0'
             elif fmt=="currency0": cell.number_format='$#,##0;[Red]-$#,##0'
             elif fmt=="currency2": cell.number_format='$#,##0.00;[Red]-$#,##0.00'
+            elif fmt=="price3": cell.number_format='$0.000'
             elif fmt=="price": cell.number_format='$0.0000'
             elif fmt=="raw4": cell.number_format='0.0000'
             elif fmt=="percent3": cell.number_format='0.000%'
@@ -2107,6 +2187,8 @@ def _pdf_report_bytes(report):
                     txt=f"${float(val):,.0f}"
                 elif fmt=="currency2":
                     txt=f"${float(val):+,.2f}"
+                elif fmt=="price3":
+                    txt=_bb_price_text(val)
                 elif fmt=="price":
                     txt=f"${float(val):.4f}"
                 elif fmt=="raw4":
@@ -2186,51 +2268,32 @@ def _fund_reports(fund_key):
     ]
 
 
-def _full_option_id(label):
-    """Parse the established exported position label; never match ticker only."""
-    m=re.fullmatch(r"([A-Z0-9.\-]+)\s+(\d{4}-\d{2}-\d{2})\s+([PC])([0-9]+(?:\.[0-9]+)?)",str(label or "").strip().upper())
-    if not m:return None
-    try:return (m.group(1),m.group(2),m.group(3),round(float(m.group(4)),6))
-    except (TypeError,ValueError,OverflowError):return None
+@_bb_precision
+def _bb_export_risk(row, mids, spots):
+    if str(row.get("instrument_type") or "").upper() != "OPTION":
+        return None, None
+    irr = _bb_irr_details(row, mids, spots)[0]
+    try:
+        key, strike, spot = _bb_option_inputs(row, spots)
+        oom = _bb_distance_pct(key[2], strike, spot)
+    except (ValueError, TypeError, OverflowError):
+        oom = None
+    return (None if irr is None else irr/100, None if oom is None else oom/100)
 
 
-def _full_bloomberg_view(report,snapshot):
-    """Format existing calculated rows; append READ-ONLY IRR/OOM for export.
-
-    Source calculations remain in the original Daily Return engine. Export's
-    two risk figures use exactly the same quote/spot/DTE helpers as the UI.
-    """
-    mids=_daily_bloomberg_mid_lookup(snapshot)
-    by_option,by_ticker=_daily_bloomberg_oom_lookup(snapshot)
+def _full_bloomberg_view(report):
+    """Append risk metrics calculated with the original, unformatted inputs."""
     rows=[]
-    for r in report["rows"]:
+    metrics=report["_bb_risk"]
+    for r,(irr,oom) in zip(report["rows"],metrics,strict=True):
         pos,qty,prev,bid,ask,market,mv,_effective,change,pnl,_contrib,source=r
-        irr=oom=None
-        key=_full_option_id(pos)
-        if key:
-            ticker,expiry,kind,strike=key
-            spot=by_option.get(key)
-            if spot is None:spot=by_ticker.get(ticker)
-            if spot is not None and math.isfinite(spot) and spot>0:
-                oom=(spot-strike)/spot if kind=="P" else (strike-spot)/spot
-                if not math.isfinite(oom):oom=None
-            mid=mids.get(key)
-            denominator=strike if kind=="P" else spot
-            try:
-                dte=_rpd_irr_days_to_expiry(expiry)
-                if (mid is not None and denominator is not None and denominator>0
-                        and dte is not None and dte>0):
-                    irr=(mid/denominator)*(364.0/dte)
-                    if not math.isfinite(irr):irr=None
-            except (TypeError,ValueError,OverflowError,ZeroDivisionError):
-                irr=None
         rows.append([pos,qty,prev,bid,ask,market,change,mv,pnl,source,irr,oom])
     return {
         "title":report["title"],"summary":report["summary"],"rows":rows,
         "headers":["Position","Qty","Previous Mark","Bloomberg Bid","Bloomberg Ask",
                    "Bloomberg Market","Change","Market Value","Estimated P&L",
                    "Effective Source","IRR","OOM"],
-        "formats":["text","integer","price","price","price","price","signed4",
+        "formats":["text","integer","price3","price3","price3","price3","signed3",
                    "currency2","currency2","text","percent2","percent2"],
         "report_key":"bloomberg-daily-return",
         "note":"Bloomberg MID is calculated without rounding; a missing BID with available ASK uses ASK / 2. "
@@ -2262,6 +2325,7 @@ def _full_yahoo_view(report):
     }
 
 
+@_bb_precision
 def _full_strike_view(fund_key,snapshot,config_version,exposure_report):
     strike=_strike_proximity_data(snapshot,config_version)
     # Reproduce the OVERVIEW risk list (within 10% of strike or ITM).
@@ -2272,8 +2336,8 @@ def _full_strike_view(fund_key,snapshot,config_version,exposure_report):
             item["ticker"],"Put" if item["type"]=="P" else "Call",item["expiry"],
             abs(item["qty"]),item["strike"],item["spot"],
             None if exposure is None else exposure/100.0,
-            None if item.get("irr") is None else item["irr"]/100.0,
-            None if item.get("distance") is None else item["distance"]/100.0,
+            None if item.get("irr") is None else item["irr"]/100,
+            None if item.get("distance") is None else item["distance"]/100,
         ])
     summary=[("Feed",strike.get("state") or "WAITING"),
              ("Within 10% / ITM",len(rows)),
@@ -2310,7 +2374,7 @@ def _full_export_payload(fund_key):
         "fund_name":"RPD Fortress Fund" if fund_key=="fortress" else "RPD Opportunity Fund",
         "exported_at":datetime.now(ZoneInfo("America/New_York")),
         "delta":delta,
-        "bloomberg":_full_bloomberg_view(bloomberg,snap),
+        "bloomberg":_full_bloomberg_view(bloomberg),
         "yahoo":_full_yahoo_view(yahoo),
         "strike":_full_strike_view(fund_key,snap,cfg,non_live),
     }
@@ -2341,6 +2405,8 @@ def _full_fmt(value,fmt, *, signed=False):
         x=float(value)
         if not math.isfinite(x):return "-"
         if fmt=="integer":return f"{x:,.0f}"
+        if fmt=="price3":return _bb_price_text(value)
+        if fmt=="signed3":return _bb_price_text(value, change=True)
         if fmt=="price":return f"${x:,.4f}"
         if fmt=="raw4":return f"{x:+.4f}"
         if fmt=="signed4":return f"{x:+.4f}"
@@ -2388,6 +2454,8 @@ def _xlsx_fund_report_bytes(fund_key):
     def fmt_cell(c,code):
         mapping={
             "integer":'#,##0;[Red]-#,##0',
+            "price3":'$#,##0.000;[Red]-$#,##0.000',
+            "signed3":'+0.000;-0.000;0.000',
             "raw4":'+0.0000;-0.0000;0.0000',
             "signed4":'+0.0000;-0.0000;0.0000',
             "price":'$#,##0.0000;[Red]-$#,##0.0000',
@@ -2975,6 +3043,7 @@ def _strike_pdf_exposure_info(report, row):
         return None
 
 
+@_bb_precision
 def _strike_option_mid(row):
     """Read an option quote from the Bloomberg snapshot without using Last/spot.
 
@@ -2985,7 +3054,7 @@ def _strike_option_mid(row):
         try:
             if value is None or value=="":
                 return None
-            parsed=float(value)
+            parsed=_bb_number(value)
             return parsed if math.isfinite(parsed) and parsed>=0 else None
         except (ValueError,TypeError,OverflowError):
             return None
@@ -3000,9 +3069,9 @@ def _strike_option_mid(row):
         ask=valid_quote(row.get("market_ask"))
     if ask is not None:
         if bid is None:
-            bid=0.0
+            bid=Decimal(0)
         if bid<=ask:
-            return (bid+ask)/2.0
+            return (bid+ask)/2
         return None  # Crossed quote; don't produce misleading IRR.
 
     # Some collector payloads provide a precomputed option MID instead.
@@ -3047,7 +3116,7 @@ def _rpd_irr_days_to_expiry(expiry, *, as_of=None, now_ny=None):
 # annualized premium return denominator: PUT = Strike, CALL = Bloomberg
 # underlying spot. Read only validated quotes; never change Daily Return P&L.
 _DAILY_BLOOMBERG_IRR_TOOLTIP = (
-    "Annualized Premium Return (not true IRR): Bloomberg option MID = "
+    "Annualized premium return uses full-precision inputs. Bloomberg option MID = "
     "(BID + ASK) / 2 (missing BID = 0 when ASK exists). "
     "PUT: MID / Strike; CALL: MID / current Bloomberg underlying price. "
     "Multiply by 364 / calendar days to expiry × 100. "
@@ -3083,37 +3152,87 @@ def _daily_bloomberg_mid_lookup(snapshot):
     return lookup
 
 
-def _daily_bloomberg_irr_html(row, mid_lookup, today=None, spot_lookup=None):
-    """Visual-only IRR; keep original current_mark/change/contribution intact."""
-    irr = None
+@_bb_precision
+def _bb_annualized_pct(mid, denominator, dte):
+    if mid is None or denominator is None or not dte or dte < 1:
+        return None
+    premium, base = _bb_number(mid), _bb_number(denominator)
+    if base <= 0 or premium < 0:
+        return None
+    # Single division after multiplying all inputs, with no quantization.
+    return (premium * 364 * 100) / (base * dte)
+
+
+def _bb_option_inputs(row, spot_lookup):
+    ticker = str(row.get("ticker") or "").upper().strip()
+    expiry = str(row.get("expiry") or "")
+    kind = str(row.get("option_type") or "").upper().strip()[:1]
+    strike = _bb_number(row.get("strike"))
+    if kind not in ("P", "C") or strike <= 0:
+        raise ValueError("Invalid option")
+    # Six-place normalization is exclusively for matching existing instrument keys.
+    # In particular, that key is never the PUT denominator.
+    key = (ticker, expiry, kind, round(float(strike), 6))
+    by_option, by_ticker = spot_lookup or ({}, {})
+    spot = by_option.get(key)
+    if spot is None:
+        spot = by_ticker.get(ticker)
+    return key, strike, _bb_number(spot) if spot is not None else None
+
+
+def _bb_irr_details(row, mid_lookup, spot_lookup=None, today=None):
     if str(row.get("instrument_type") or "").upper() == "OPTION":
         try:
-            ticker = str(row.get("ticker") or "").upper().strip()
-            expiry = str(row.get("expiry") or "")
-            kind = str(row.get("option_type") or "").upper().strip()[:1]
-            strike = round(float(row.get("strike")), 6)
-            dte = _rpd_irr_days_to_expiry(expiry, as_of=today)
-            mid = mid_lookup.get((ticker, expiry, kind, strike))
-            # Nirvana: PUT premium return is relative to strike collateral;
-            # CALL premium return is relative to the underlying share value.
-            denominator = strike if kind == "P" else None
-            if kind == "C" and spot_lookup is not None:
-                by_option, by_ticker = spot_lookup
-                denominator = by_option.get((ticker, expiry, kind, strike))
-                if denominator is None:
-                    denominator = by_ticker.get(ticker)
-            if (kind in ("P", "C") and denominator is not None
-                    and math.isfinite(denominator) and denominator > 0
-                    and dte is not None and mid is not None):
-                value = 100.0 * (mid / denominator) * (364.0 / dte)
-                if math.isfinite(value):
-                    irr = value
+            key, strike, spot = _bb_option_inputs(row, spot_lookup)
+            dte = _rpd_irr_days_to_expiry(key[1], as_of=today)
+            mid = mid_lookup.get(key)
+            base = strike if key[2] == "P" else spot
+            value = _bb_annualized_pct(mid, base, dte)
+            if value is not None:
+                return value, mid, base, dte
         except (TypeError, ValueError, OverflowError, ZeroDivisionError):
             pass
-    klass = "strike-irr strike-irr-green" if irr is not None and irr <= 10.0 else "strike-irr"
-    label = "—" if irr is None else f"{irr:,.2f}%"
-    return f'<span class="{klass}">{label}</span>'
+    return None, None, None, None
 
+
+def _daily_bloomberg_irr_html(row, mid_lookup, today=None, spot_lookup=None):
+    irr, mid, base, dte = _bb_irr_details(row, mid_lookup, spot_lookup, today)
+    klass = "strike-irr strike-irr-green" if irr is not None and irr <= 10 else "strike-irr"
+    label = "—" if irr is None else f"{irr:,.2f}%"
+    title = _DAILY_BLOOMBERG_IRR_TOOLTIP
+    if irr is not None:
+        is_put = str(row.get("option_type") or "").upper().strip().startswith("P")
+        base_name = "strike" if is_put else "underlying"
+        price_name = "ASK/2" if row.get("market_source") == "PX_ASK_HALF" else "MID"
+        title = (f"{price_name} ${_bb_number(mid):f} ÷ {base_name} ${base:f} "
+                 f"× 364 ÷ {dte} day{'s' if dte != 1 else ''} × 100 = {label}")
+    return f'<span class="{klass}" title="{html.escape(title, quote=True)}">{label}</span>'
+
+
+@_bb_precision
+def _bb_distance_pct(kind, strike, spot):
+    if spot is None:
+        return None
+    strike, spot = _bb_number(strike), _bb_number(spot)
+    if spot <= 0:
+        return None
+    return (spot-strike if kind == "P" else strike-spot)*100 / spot
+
+
+def _bb_daily_row_html(row, mids, spots, live):
+    # Render only after fund calculations and server-side viewer filtering.
+    fields = "".join(_bb_price_cell(row.get(k)) for k in
+                     ("baseline_price", "bid", "ask", "market_mark"))
+    change = _bb_price_cell(row.get("change"), change=True)
+    pnl = row.get("estimated_pnl")
+    pnl_text = "—" if pnl is None else f"${_bb_number(pnl):+z,.2f}"
+    return (f'<tr><td>{html.escape(_opp_position_label(row))}</td>'
+            f'<td>{_bb_number(row.get("quantity") or 0):,.0f}</td>{fields}{change}'
+            f'<td>{_daily_market_value_html(row)}</td><td>{pnl_text}</td>'
+            f'<td>{html.escape(str(row.get("effective_source") or ""))}</td>'
+            f'<td title="{html.escape(_LIVE_EXPOSURE_TOOLTIP, quote=True)}">{_live_exposure_value_html(row, live)}</td>'
+            f'<td>{_daily_bloomberg_irr_html(row, mids, spot_lookup=spots)}</td>'
+            f'<td>{_daily_bloomberg_oom_html(row, spots)}</td></tr>')
 
 
 # v6.15.7.18 — Read-only Bloomberg Live Exposure estimate for FULL Daily Return pages ONLY.
@@ -3137,6 +3256,7 @@ _LIVE_EXPOSURE_HEADER = (
 )
 
 
+@_bb_precision
 def _live_exposure_estimate(calc, baseline_nav, snapshot):
     """Display-only; approximate Nirvana gross exposure, never touch P&L/Delta.
 
@@ -3147,8 +3267,8 @@ def _live_exposure_estimate(calc, baseline_nav, snapshot):
     results = {}
     calc_rows = list((calc or {}).get("rows") or [])
     try:
-        nav = float(baseline_nav)
-        pnl = float((calc or {}).get("estimated_pnl"))
+        nav = _bb_number(baseline_nav)
+        pnl = _bb_number((calc or {}).get("estimated_pnl"))
         estimated_nav = nav + pnl
         if not all(math.isfinite(x) for x in (nav, pnl, estimated_nav)) or nav <= 0 or estimated_nav <= 0:
             raise ValueError("Invalid estimated NAV")
@@ -3163,7 +3283,7 @@ def _live_exposure_estimate(calc, baseline_nav, snapshot):
             continue
         ticker = str(r.get("ticker") or "").upper().strip()
         try:
-            equity_price = float(r.get("market_mark"))
+            equity_price = _bb_number(r.get("market_mark"))
             if math.isfinite(equity_price) and equity_price > 0 and ticker:
                 ticker_spots[ticker] = equity_price
         except (ValueError, TypeError, OverflowError):
@@ -3175,8 +3295,8 @@ def _live_exposure_estimate(calc, baseline_nav, snapshot):
     for r in calc_rows:
         ticker = str(r.get("ticker") or "").upper().strip()
         try:
-            qty = float(r.get("quantity") or 0)
-            multiplier = float(r.get("multiplier") or (100 if str(r.get("instrument_type") or "").upper()=="OPTION" else 1))
+            qty = _bb_number(r.get("quantity") or 0)
+            multiplier = _bb_number(r.get("multiplier") or (100 if str(r.get("instrument_type") or "").upper()=="OPTION" else 1))
             if not all(math.isfinite(x) for x in (qty, multiplier)) or multiplier <= 0:
                 continue
         except (ValueError, TypeError, OverflowError):
@@ -3187,8 +3307,8 @@ def _live_exposure_estimate(calc, baseline_nav, snapshot):
             shares[ticker] = shares.get(ticker, 0) + qty*multiplier
         elif typ == "OPTION" and opt == "C" and qty < 0:
             calls[ticker] = calls.get(ticker, 0) + abs(qty)*multiplier
-    calls_covered = {ticker: shares.get(ticker, 0) + 1e-6 >= demand for ticker, demand in calls.items()}
-    total_usd = 0.0
+    calls_covered = {ticker: shares.get(ticker, 0) + Decimal("0.000001") >= demand for ticker, demand in calls.items()}
+    total_usd = Decimal(0)
     missing = []
     for r in calc_rows:
         key = _dr_position_key(r)
@@ -3196,8 +3316,8 @@ def _live_exposure_estimate(calc, baseline_nav, snapshot):
         kind = str(r.get("instrument_type") or "").upper()
         opt = str(r.get("option_type") or "").upper().strip()[:1]
         try:
-            qty = float(r.get("quantity") or 0)
-            multiplier = float(r.get("multiplier") or (100 if kind == "OPTION" else 1))
+            qty = _bb_number(r.get("quantity") or 0)
+            multiplier = _bb_number(r.get("multiplier") or (100 if kind == "OPTION" else 1))
             if not all(math.isfinite(x) for x in (qty, multiplier)) or multiplier <= 0:
                 raise ValueError("Bad position size")
         except (ValueError, TypeError, OverflowError):
@@ -3206,34 +3326,34 @@ def _live_exposure_estimate(calc, baseline_nav, snapshot):
             continue
         value = None
         if abs(qty) < 1e-8: # Closed intraday: present as zero, never stale exposure.
-            value = 0.0
+            value = Decimal(0)
         elif kind == "EQUITY" and qty > 0:
             spot = ticker_spots.get(ticker)
             if spot is not None and math.isfinite(spot) and spot > 0:
                 value = qty * multiplier * spot
         elif kind == "OPTION" and opt == "P" and qty < 0:
             try:
-                strike = float(r.get("strike"))
+                strike = _bb_number(r.get("strike"))
                 expiry = str(r.get("expiry") or "")
-                spot = opt_spots.get((ticker, expiry, "P", round(strike, 6)))
+                spot = opt_spots.get((ticker, expiry, "P", round(float(strike), 6)))
                 if spot is None:
                     spot = ticker_spots.get(ticker)
                 if strike > 0 and math.isfinite(strike) and spot is not None and math.isfinite(spot) and spot > 0:
-                    value = abs(qty) * multiplier * min(strike, spot)
+                    value = abs(qty) * multiplier * min(strike, _bb_number(spot))
             except (ValueError, TypeError, OverflowError):
                 pass
         elif kind == "OPTION" and opt == "C" and qty < 0 and calls_covered.get(ticker, False):
-            value = 0.0  # Covered by shares already counted above; avoid double count.
+            value = Decimal(0)  # Covered by shares already counted above; avoid double count.
         # For unknown LONG options, naked calls or short equity, no verified
         # Nirvana methodology; never silently represent as zero exposure.
         if value is None or not math.isfinite(value):
             results[key] = None
             missing.append(key)
         else:
-            results[key] = value / estimated_nav * 100.0
+            results[key] = value * 100 / estimated_nav
             total_usd += value
     partial = bool(missing) or not bool((calc or {}).get("complete"))
-    return {"by_key": results, "total_pct": total_usd / estimated_nav * 100.0,
+    return {"by_key": results, "total_pct": total_usd * 100 / estimated_nav,
             "estimated_nav": estimated_nav, "partial": partial,
             "reason": (f"{len(missing)} unmatched or unsupported position(s)" if missing
                        else "Bloomberg P&L coverage is partial" if not (calc or {}).get("complete") else "")}
@@ -3286,7 +3406,7 @@ def _daily_bloomberg_oom_lookup(snapshot):
         if not ticker or str(quote.get("spot_source") or "") not in accepted:
             continue
         try:
-            spot = float(quote.get("underlying_spot"))
+            spot = _bb_number(quote.get("underlying_spot"))
             if not math.isfinite(spot) or spot <= 0:
                 continue
         except (ValueError, TypeError, OverflowError):
@@ -3310,18 +3430,8 @@ def _daily_bloomberg_oom_html(row, spot_lookup):
     distance = None
     if str(row.get("instrument_type") or "").upper() == "OPTION":
         try:
-            ticker = str(row.get("ticker") or "").upper().strip()
-            expiry = str(row.get("expiry") or "")
-            kind = str(row.get("option_type") or "").upper().strip()[:1]
-            strike = round(float(row.get("strike")), 6)
-            by_option, by_ticker = spot_lookup
-            spot = by_option.get((ticker, expiry, kind, strike))
-            if spot is None:
-                spot = by_ticker.get(ticker)
-            if kind in ("P", "C") and strike > 0 and spot is not None:
-                value = 100.0 * ((spot - strike) if kind == "P" else (strike - spot)) / spot
-                if math.isfinite(value):
-                    distance = value
+            key, strike, spot = _bb_option_inputs(row, spot_lookup)
+            distance = _bb_distance_pct(key[2], strike, spot)
         except (TypeError, ValueError, OverflowError, ZeroDivisionError):
             pass
     klass = "daily-oom"
@@ -3397,9 +3507,8 @@ def _strike_proximity_data(snapshot, expected_version, *, include_all=False, as_
         premium=_strike_option_mid(row)
         try:
             dte=_rpd_irr_days_to_expiry(expiry, as_of=today)
-            denominator = strike if typ=="P" else (spot if valid_spot else None)
-            if premium is not None and denominator is not None and denominator>0 and dte is not None:
-                irr=100.0*(premium/denominator)*(364.0/dte)
+            denominator = row.get("strike") if typ=="P" else (row.get("underlying_spot") if valid_spot else None)
+            irr=_bb_annualized_pct(premium, denominator, dte)
         except (ValueError,TypeError,OverflowError,ZeroDivisionError):
             pass
         if spot is None or not math.isfinite(spot) or spot<=0 or src not in accepted_sources:
@@ -3410,7 +3519,7 @@ def _strike_proximity_data(snapshot, expected_version, *, include_all=False, as_
                                        "distance":None,"source":src})
             continue
         # Signed distance as % of current underlying: OTM positive, ITM negative for BOTH types.
-        distance_pct=100*((spot-strike) if typ=="P" else (strike-spot))/spot
+        distance_pct=_bb_distance_pct(typ, row.get("strike"), row.get("underlying_spot"))
         item={"ticker":ticker,"type":typ,"expiry":expiry,"qty":abs(qty),
               "strike":strike,"spot":spot,"irr":irr,"distance":distance_pct,"source":src}
         result["all_rows"].append(item)
@@ -3977,7 +4086,7 @@ def _strike_live_context(db, fund, snapshot, exposure_report):
             live = {"by_key":{}, "total_pct":None, "partial":True,
                     "reason":"Fortress P&L baseline unavailable"}
         else:
-            nav=float(baseline.nav_usd or 0)
+            nav=baseline.nav_usd or 0
             calc=_daily_with_ledger(db,"fortress","bloomberg",positions,nav,snapshot,baseline.report_date)
             live=_live_exposure_estimate(calc,nav,snapshot)
     else:
@@ -3987,7 +4096,7 @@ def _strike_live_context(db, fund, snapshot, exposure_report):
             live={"by_key":{}, "total_pct":None, "partial":True,
                   "reason":"Opportunity P&L baseline unavailable"}
         else:
-            nav=float(baseline.get("nav_usd") or 0)
+            nav=baseline.get("nav_usd") or 0
             positions=_opp_baseline_positions_for_calc(baseline)
             calc=_daily_with_ledger(db,"opportunity","bloomberg",positions,nav,snapshot,baseline.get("report_date"))
             live=_live_exposure_estimate(calc,nav,snapshot)
@@ -4253,21 +4362,17 @@ def opportunity_bloomberg_daily_return(request:Request):
         extra=' <a href="/admin/opportunity">Upload Opportunity P&amp;L Report</a>' if u["username"]==ADMIN_USER else ''
         return page("Opportunity Bloomberg Daily Return",f'<h1>RPD Opportunity Fund — Bloomberg Daily Return</h1><div class="card"><div class="notice">No Opportunity P&amp;L baseline loaded.{extra}</div></div>',u)
     pos=_opp_baseline_positions_for_calc(b)
-    with SessionLocal() as db: calc=_daily_with_ledger(db,"opportunity","bloomberg",pos,float(b.get("nav_usd") or 0),snap,b.get("report_date"))
-    ret=float(calc["estimated_return_pct"]);pnl=float(calc["estimated_pnl"]);rows=""
+    with SessionLocal() as db: calc=_daily_with_ledger(db,"opportunity","bloomberg",pos,b.get("nav_usd") or 0,snap,b.get("report_date"))
+    ret=calc["estimated_return_pct"];pnl=calc["estimated_pnl"]
     irr_mids=_daily_bloomberg_mid_lookup(snap)
     oom_spots=_daily_bloomberg_oom_lookup(snap)
-    live_exp=_live_exposure_estimate(calc, float(b.get("nav_usd") or 0), snap)
+    live_exp=_live_exposure_estimate(calc, b.get("nav_usd") or 0, snap)
     # IMPORTANT: calculations above use ALL positions. Limit only the HTML
     # table rows for this signed-in viewer, with no change to metrics/exports.
     with SessionLocal() as db:
         hidden_by_user=_opp_bloomberg_hidden_by_user(db)
     visible_rows=_opp_bloomberg_rows_for_viewer(calc["rows"],u["username"],hidden_by_user)
-    for r in visible_rows:
-        strike="" if r.get("strike") is None else f'{r["strike"]:g}';name=(f'{r["ticker"]} {r["expiry"]} {r["option_type"]}{strike}' if r["instrument_type"]=="OPTION" else r["ticker"]);manual=r.get("bloomberg_manual_price");mv='' if manual is None else f'{float(manual):.4f}'
-        mh=_daily_market_value_html(r)
-        fmt=lambda v:'—' if v is None else f'${float(v):.2f}'
-        rows+=f'<tr><td>{html.escape(name)}</td><td>{float(r["quantity"]):,.0f}</td><td>{fmt(r.get("baseline_price"))}</td><td>{fmt(r.get("bid"))}</td><td>{fmt(r.get("ask"))}</td><td>{fmt(r.get("market_mark"))}</td><td>{"—" if r.get("change") is None else f"{r["change"]:+.2f}"}</td><td>{mh}</td><td>{"—" if r.get("estimated_pnl") is None else f"${r["estimated_pnl"]:+,.2f}"}</td><td>{html.escape(r.get("effective_source") or "")}</td><td title="{html.escape(_LIVE_EXPOSURE_TOOLTIP, quote=True)}">{_live_exposure_value_html(r, live_exp)}</td><td title="{html.escape(_DAILY_BLOOMBERG_IRR_TOOLTIP, quote=True)}">{_daily_bloomberg_irr_html(r, irr_mids, spot_lookup=oom_spots)}</td><td>{_daily_bloomberg_oom_html(r, oom_spots)}</td></tr>'
+    rows="".join(_bb_daily_row_html(r, irr_mids, oom_spots, live_exp) for r in visible_rows)
     status="FULL" if calc["complete"] else "PARTIAL";warn='' if calc["complete"] else '<div class="notice"><strong>PARTIAL:</strong> Bloomberg has not supplied a usable current mark for every Opportunity position.</div><br>'
     body=f'''<h1>RPD Opportunity Fund — Bloomberg Daily Return</h1>{_fund_export_buttons("opportunity")}<div class="grid bloomberg-live-exposure-grid"><div class="card metric"><div class="muted">Status</div><div class="v {'ok' if calc['complete'] else 'bad'}">{status}</div></div><div class="card metric"><div class="muted">Estimated Daily Return</div><div class="v">{ret:+.4f}%</div></div>{_live_exposure_metric_html(live_exp)}<div class="card metric"><div class="muted">Estimated P&amp;L</div><div class="v">${pnl:+,.2f}</div></div><div class="card metric"><div class="muted">Baseline NAV</div><div class="v">${float(b.get('nav_usd') or 0):,.2f}</div><div class="muted">Report {html.escape(str(b.get('report_date') or ''))}</div></div><div class="card metric"><div class="muted">Coverage</div><div class="v">{calc['coverage_valid']}/{calc['coverage_total']}</div><div class="muted">Bloomberg marks</div></div></div>{warn}<div class="card"><div class="muted">Collector snapshot</div>{html.escape(format_new_york_time((snap or {}).get('timestamp_utc','')))}</div><div class="card daily-return-card">{_MARKET_VALUE_MOBILE_NOTE_HTML}<table class="daily-return-table daily-bloomberg"><thead><tr><th>Position</th><th>Qty</th><th>Previous Mark</th><th>Bloomberg Bid</th><th>Bloomberg Ask</th><th>Bloomberg Market</th><th>Change</th>{_MARKET_VALUE_HEADER_HTML}<th>Estimated P&amp;L</th><th>Effective Source</th>{_LIVE_EXPOSURE_HEADER}{_DAILY_BLOOMBERG_IRR_HEADER}{_DAILY_BLOOMBERG_OOM_HEADER}</tr></thead><tbody>{rows}</tbody></table></div>'''
     response=page("Opportunity Bloomberg Daily Return",body,u,60 if auto_refresh_allowed() else None)
@@ -5101,7 +5206,7 @@ def bloomberg_daily_return_page(request:Request):
             "report_date":b.report_date,
             "run_date":b.run_date,
             "filename":b.filename,
-            "nav_usd":float(b.nav_usd),
+            "nav_usd":b.nav_usd,
         }
         snap,age=latest_snapshot(db)
 
@@ -5112,11 +5217,11 @@ def bloomberg_daily_return_page(request:Request):
         "expiry":p.expiry,
         "option_type":p.option_type,
         "strike":p.strike,
-        "quantity":float(p.quantity),
-        "multiplier":float(p.multiplier or 100),
-        "baseline_price":float(p.baseline_price) if p.baseline_price is not None else None,
+        "quantity":p.quantity,
+        "multiplier":p.multiplier or 100,
+        "baseline_price":p.baseline_price,
         "position_id":p.id,
-        "bloomberg_manual_price":float(p.bloomberg_manual_price) if p.bloomberg_manual_price is not None else None,
+        "bloomberg_manual_price":p.bloomberg_manual_price,
     } for p in dbpos]
 
     with SessionLocal() as db:
@@ -5124,11 +5229,10 @@ def bloomberg_daily_return_page(request:Request):
     snapshot_ts=(snap or {}).get("timestamp_utc","")
     collector_id=(snap or {}).get("collector_id","")
     collector_mode=(snap or {}).get("mode","")
-    rows=""
     irr_mids=_daily_bloomberg_mid_lookup(snap)
     oom_spots=_daily_bloomberg_oom_lookup(snap)
     live_exp=_live_exposure_estimate(calc, baseline["nav_usd"], snap)
-    total_pnl=float(calc["estimated_pnl"])
+    total_pnl=calc["estimated_pnl"]
     valid=calc["coverage_valid"]
     total=calc["coverage_total"]
     ret=calc["estimated_return_pct"]
@@ -5138,25 +5242,7 @@ def bloomberg_daily_return_page(request:Request):
     with SessionLocal() as db:
         hidden_by_user=_fortress_bloomberg_hidden_by_user(db)
     visible_rows=_opp_bloomberg_rows_for_viewer(calc["rows"],u["username"],hidden_by_user)
-    for r in visible_rows:
-        posname=_opp_position_label(r)
-        fmt=lambda value: "—" if value is None else f'${float(value):.2f}'
-        prev_txt=fmt(r.get("baseline_price"));bid_txt=fmt(r.get("bid"));ask_txt=fmt(r.get("ask"))
-        market_txt=fmt(r.get("market_mark"));cur_txt=fmt(r.get("current_mark"))
-        chg_txt="—" if r.get("change") is None else f'{float(r["change"]):+.2f}'
-        pnl_txt="—" if r.get("estimated_pnl") is None else f'${float(r["estimated_pnl"]):+,.2f}'
-        con_txt="—" if r.get("contribution_pct") is None else f'{float(r["contribution_pct"]):+.4f}%'
-        manual=r.get("bloomberg_manual_price")
-        manual_val="" if manual is None else f'{float(manual):.4f}'
-        pid=r.get("position_id")
-        manual_html=_daily_market_value_html(r)
-        rows+=(f'<tr><td>{html.escape(posname)}</td><td>{float(r.get("quantity") or 0):,.0f}</td>'
-               f'<td>{prev_txt}</td><td>{bid_txt}</td><td>{ask_txt}</td><td>{market_txt}</td>'
-               f'<td>{chg_txt}</td><td>{manual_html}</td><td>{pnl_txt}</td>'
-               f'<td>{html.escape(str(r.get("effective_source") or ""))}</td>'
-               f'<td title="{html.escape(_LIVE_EXPOSURE_TOOLTIP, quote=True)}">{_live_exposure_value_html(r, live_exp)}</td>'
-               f'<td title="{html.escape(_DAILY_BLOOMBERG_IRR_TOOLTIP, quote=True)}">{_daily_bloomberg_irr_html(r, irr_mids, spot_lookup=oom_spots)}</td><td>{_daily_bloomberg_oom_html(r, oom_spots)}</td></tr>')
-
+    rows="".join(_bb_daily_row_html(r, irr_mids, oom_spots, live_exp) for r in visible_rows)
     if not snap:
         status="WAITING"; status_class="bad"; feed_note="No Bloomberg Collector snapshot yet."
     elif valid==0:
@@ -5186,7 +5272,8 @@ def bloomberg_daily_return_page(request:Request):
 <br><div class="muted" style="margin-top:6px">
 Bloomberg snapshot: {html.escape(format_new_york_time(snapshot_ts)) if snapshot_ts else '—'}
 {(' · Collector: '+html.escape(collector_id)) if collector_id else ''}
-<br>Current Mark = Bloomberg option Bid/Ask midpoint when both are available; otherwise Bloomberg Last.
+<br>Bloomberg prices are shown to three decimals. Calculations use the original precision.
+Option marks use the bid/ask midpoint, or half the ask when the bid is missing or zero. See Effective Source for other marks.
 Formula: (Current Mark − Previous P&amp;L Report Price) × Quantity × Multiplier. v6.15 intraday adjustments: Signed Trade Qty × (Current Mark − Execution Price) × Multiplier; confirmed worthless and automatically estimated OTM expirations use a zero mark.
 Daily Return = Total Estimated P&amp;L ÷ Baseline NAV.
 </div></div>
