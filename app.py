@@ -1757,6 +1757,10 @@ def _market_config_position_from_daily(p):
         return {"instrument_type":"OPTION","ticker":ticker,"expiry":p.get("expiry") or "","option_type":p.get("option_type") or "","strike":p.get("strike"),"quantity":p.get("quantity"),"multiplier":p.get("multiplier",100),"bloomberg_security":option_security(ticker,p.get("expiry") or "",p.get("option_type") or "P",p.get("strike")),"underlying_security":f"{ticker} US Equity"}
     return {"instrument_type":"EQUITY","ticker":ticker,"expiry":"","option_type":"","strike":None,"quantity":p.get("quantity"),"multiplier":1.0,"bloomberg_security":f"{ticker} US Equity","underlying_security":f"{ticker} US Equity"}
 
+# v6.15.7.25: shared Delta-only exclusion for both funds.
+def _delta_excluded(position):
+    return str(position.get("ticker") or "").strip().upper() == "TLT"
+
 def _merge_market_positions(delta_positions,daily_positions):
     merged={}
     def key(p):
@@ -1764,7 +1768,7 @@ def _merge_market_positions(delta_positions,daily_positions):
         if inst=="OPTION":return ("OPTION",str(p.get("ticker") or "").upper(),str(p.get("expiry") or ""),str(p.get("option_type") or "").upper(),round(float(p.get("strike") or 0),6))
         return (inst,str(p.get("ticker") or "").upper())
     for p in delta_positions or []:
-        x=dict(p);x["use_for_delta"]=True;x["use_for_daily_return"]=False;merged[key(x)]=x
+        x=dict(p);x["use_for_delta"]=not _delta_excluded(x);x["use_for_daily_return"]=False;merged[key(x)]=x
     for p in daily_positions or []:
         x=_market_config_position_from_daily(p);k=key(x)
         if k in merged: merged[k]["use_for_daily_return"]=True
@@ -1833,7 +1837,7 @@ def _collect_delta_export(fund_key):
             limit=float(get_setting(db,"limit_pct","15"))
             if not snap:
                 raise HTTPException(404,"No Fortress Bloomberg Delta snapshot is available.")
-            raw_positions=snap.get("positions",[]) or []
+            raw_positions=[x for x in (snap.get("positions",[]) or []) if not (_delta_excluded(x) and x.get("use_for_delta") is False)]
             positions=sorted(raw_positions,key=lambda x:abs(float(x.get("contribution_pct") or 0)),reverse=True)
             buffer=snap.get("buffer_pct")
             title="RPD Fortress Fund - Bloomberg Delta Monitor"
@@ -4300,7 +4304,7 @@ def dashboard(request:Request):
         status="MARKET CLOSED" if closed_mode else ("OFFLINE / STALE" if stale else mode)
         pct=p.get("delta_exposure_pct",0) or 0;buf=p.get("buffer_pct",0) or 0;exp=p.get("delta_exposure_usd",0) or 0;cov=p.get("coverage",{})
         rows=""
-        for r in sorted(p.get("positions",[]),key=lambda x:abs(x.get("contribution_pct",0)),reverse=True):
+        for r in sorted([x for x in p.get("positions",[]) if not (_delta_excluded(x) and x.get("use_for_delta") is False)],key=lambda x:abs(x.get("contribution_pct",0)),reverse=True):
             rows+=f'<tr><td>{html.escape(r.get("ticker",""))} {html.escape(r.get("expiry",""))} {html.escape(r.get("option_type",""))}{r.get("strike")}</td><td>{r.get("quantity",0):,.0f}</td><td>{_delta_input_cell(r.get("delta"),r.get("delta_source"),"delta")}</td><td>{_delta_input_cell(r.get("underlying_spot"),r.get("spot_source"),"price")}</td><td>{_delta_input_cell(r.get("multiplier"),None,"multiplier")}</td><td>${r.get("delta_exposure_usd",0):,.0f}</td><td>{r.get("contribution_pct",0):.3f}%</td></tr>'
         mismatch=p.get("config_version")!=cfg
         body=f"""<h1>RPD Fortress Fund — Bloomberg Delta Monitor</h1>{_fund_export_buttons("fortress")}<div class="grid">
@@ -5494,7 +5498,7 @@ def collector_config_v2(request:Request):
         fdelta=[p for p in fdelta if _dr_position_key(p) not in fexpired]
         opos_delta=[p for p in opos_delta if _dr_position_key(p) not in oexpired]
         fmerged=_merge_market_positions(fdelta,fdaily);omerged=_merge_market_positions(opos_delta,opos_daily)
-        version=f'F{fcfg}-FB{getattr(fb,"id",0) if fb else 0}-O{ocfg}-OB{(ob or {}).get("version",0)}'
+        version=f'F{fcfg}-FB{getattr(fb,"id",0) if fb else 0}-O{ocfg}-OB{(ob or {}).get("version",0)}-DX1'
         return {"version":version,"poll_seconds":120,"funds":{"fortress":{"fund_key":"fortress","portfolio_name":"RPD Fortress Fund","version":fcfg,"nav_usd":fnav,"limit_pct":flimit,"positions":fmerged},"opportunity":{"fund_key":"opportunity","portfolio_name":"RPD Opportunity Fund","version":ocfg,"nav_usd":float((oe or {}).get("nav_usd") or 0),"limit_pct":olimit,"positions":omerged}}}
 
 @app.post("/api/collector/snapshot-v2")
@@ -5551,7 +5555,7 @@ def collector_config(request:Request):
         fdate=str(get_setting(db,"fortress_exposure_report_date","") or _daily_report_date(db,"fortress"))
         positions=_overlay_positions(positions,_active_trades(db,"fortress",fdate))
         confirmed=_confirmed_expiry_keys(db,"fortress",fdate)
-        positions=[p for p in positions if _dr_position_key(p) not in confirmed]
+        positions=[p for p in positions if _dr_position_key(p) not in confirmed and not _delta_excluded(p)]
         return {"version":int(get_setting(db,"config_version","1")),"updated_at":get_setting(db,"config_updated_at",""),"portfolio_name":get_setting(db,"portfolio_name","RPD Fortress Fund"),"nav_usd":float(get_setting(db,"nav_usd","0")),"limit_pct":float(get_setting(db,"limit_pct","15")),"positions":positions}
 
 @app.post("/api/collector/snapshot")
